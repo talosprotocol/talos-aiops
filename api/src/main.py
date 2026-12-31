@@ -1,8 +1,9 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from contextlib import asynccontextmanager
 import os
 import asyncio
 import logging
+import math
 from datetime import datetime, timezone
 import uuid
 from prometheus_client import Gauge, generate_latest, CONTENT_TYPE_LATEST
@@ -33,6 +34,13 @@ MAX_HISTORY = 100
 
 # Job Tracking for Demo
 JOBS = {}
+
+# Last Measurement UTC
+LAST_MEASUREMENT: datetime | None = None
+AIOPS_INTEGRITY_SCORE.set(float('nan'))
+
+# Stale Threshold
+STALE_THRESHOLD = 60  # seconds
 
 class TriggerRequest(BaseModel):
     action: str
@@ -68,6 +76,7 @@ app = FastAPI(title="Talos AIOps", lifespan=lifespan)
 
 async def background_scoring_loop():
     """Periodically finalize traces and update the model."""
+    global LAST_MEASUREMENT
     while True:
         try:
             # 1. Maintenance (timeouts)
@@ -93,39 +102,52 @@ async def background_scoring_loop():
             ready = engine.total_traces > 100 # Simple readiness threshold
             AIOPS_MODEL_READY.set(1 if ready else 0)
             
-            # Calculate Integrity Score (Real Logic)
-            current_integrity = 1.0
-            if SCORE_HISTORY:
+            if traces and SCORE_HISTORY:
                 avg_score = sum(SCORE_HISTORY) / len(SCORE_HISTORY)
-                current_integrity = 1.0 / (1.0 + avg_score)
-            
-            AIOPS_INTEGRITY_SCORE.set(current_integrity)
-            
+                AIOPS_INTEGRITY_SCORE.set(1.0 / (1.0 + avg_score))
+                LAST_MEASUREMENT = datetime.now(timezone.utc)
         except Exception as e:
             logger.error(f"Scoring loop error: {e}")
             
         await asyncio.sleep(5)
 
+
+def integrity_snapshot():
+    measured_at = LAST_MEASUREMENT
+    result = {
+        "integrity_score": None,
+        "measurement_state": "unavailable",
+        "measured_at": measured_at.isoformat() if measured_at else None,
+    }
+    if measured_at is None:
+        return result
+    if (datetime.now(timezone.utc) - measured_at).total_seconds() > STALE_THRESHOLD:
+        return {**result, "measurement_state": "stale"}
+    try:
+        score = AIOPS_INTEGRITY_SCORE.collect()[0].samples[0].value
+    except (IndexError, AttributeError):
+        return result
+    if not isinstance(score, (int, float)) or not math.isfinite(score):
+        return result
+    return {**result, "integrity_score": score, "measurement_state": "current"}
+
+
 @app.get("/v1/status")
 async def get_v1_status():
     """V1 status endpoint for dashboard parity."""
     ready = engine.total_traces > 100
-    score = 1.0
-    try:
-        score = AIOPS_INTEGRITY_SCORE.collect()[0].samples[0].value
-    except (IndexError, AttributeError):
-        pass
-        
     return {
         "status": "ready" if ready else "training",
         "model_ready": ready,
-        "integrity_score": score,
+        **integrity_snapshot(),
         "active_traces": len(assembler.traces)
     }
 
 @app.post("/v1/trigger")
 async def trigger_job(req: TriggerRequest):
     """Trigger a mock DevOps job for demonstration."""
+    if os.getenv("TALOS_AIOPS_DEMO") != "1":
+        raise HTTPException(status_code=503, detail="Simulation is disabled")
     job_id = f"job-{uuid.uuid4().hex[:8]}"
     
     status = "queued"
@@ -136,6 +158,7 @@ async def trigger_job(req: TriggerRequest):
         
     job = {
         "job_id": job_id,
+        "simulated": True,
         "status": status,
         "action": req.action,
         "timestamp": datetime.now(timezone.utc).isoformat()
@@ -147,10 +170,12 @@ async def trigger_job(req: TriggerRequest):
 @app.get("/v1/logs")
 async def get_logs(limit: int = 200):
     """Return recent system logs."""
+    if os.getenv("TALOS_AIOPS_DEMO") != "1":
+        raise HTTPException(status_code=503, detail="Simulation is disabled")
     # Mock logs for demo
     return [
-        f"[{datetime.now(timezone.utc).isoformat()}] INFO: Ingestion worker processed batch",
-        f"[{datetime.now(timezone.utc).isoformat()}] INFO: Anomaly model updated (traces={engine.total_traces})",
+        f"[{datetime.now(timezone.utc).isoformat()}] DEMO: Ingestion worker processed batch",
+        f"[{datetime.now(timezone.utc).isoformat()}] DEMO: Anomaly model updated (traces={engine.total_traces})",
     ]
 
 @app.get("/health")
@@ -161,18 +186,12 @@ async def health():
 async def integrity_metrics():
     """Operational metrics for the anomaly detection engine."""
     ready = engine.total_traces > 100
-    score = 1.0
-    try:
-        score = AIOPS_INTEGRITY_SCORE.collect()[0].samples[0].value
-    except (IndexError, AttributeError):
-        pass
-
     return {
         "model_ready": ready,
         "readiness_reason": "ok" if ready else f"insufficient_data ({engine.total_traces}/100 traces)",
         "training_window_traces": engine.total_traces,
-        "integrity_score": score,
-        "recent_anomaly_scores_avg": sum(SCORE_HISTORY)/len(SCORE_HISTORY) if SCORE_HISTORY else 0.0,
+        **integrity_snapshot(),
+        "recent_anomaly_scores_avg": sum(SCORE_HISTORY)/len(SCORE_HISTORY) if SCORE_HISTORY else None,
         "stats": {
             "states": len(engine.states),
             "edges": len(engine.edge_counts),
